@@ -123,6 +123,10 @@ export const id = PLUGIN_ID;
 /** impl/12 §4.3, the OpenCode 1.19 / KiloCode shape: registers the ctx_* tools through `app.tool` and returns the
  *  hook object, closed over `cwd`. OpenCode 2 does not call this; it calls `setup(ctx)` below (D-OC2-SETUP-1). */
 export async function setupLegacy(app: OpenCodeApp) {
+  return (await createLegacyHooks(app)).hooks;
+}
+
+async function createLegacyHooks(app: OpenCodeApp) {
   const cwd = app.directory; // §4.2 step 2: read once per plugin load
   const env = process.env;
   const turns = new Map<string, number>(); // sessionID -> turn, counted by chat.message
@@ -208,7 +212,7 @@ export async function setupLegacy(app: OpenCodeApp) {
     });
   }
 
-  return {
+  const hooks = {
     // UserPromptSubmit; also the turn counter step-finish and tool calls read (D-M5-P2-2).
     "chat.message": async (input: { sessionID?: string }, output: { parts?: TextPart[] }) => {
       const sessionId = input.sessionID ?? "";
@@ -262,6 +266,7 @@ export async function setupLegacy(app: OpenCodeApp) {
       await call({ type: "step-finish", sessionID: sessionId, turn: turnOf(sessionId) });
     },
   };
+  return { hooks, close: () => journal.close() };
 }
 
 // ---- OpenCode 2 (D-OC2-SETUP-1) ----------------------------------------------------------------------------------
@@ -376,7 +381,7 @@ function agentResolver(ctx: OpenCode2Context, ownTools: string[]): (agent: strin
 export async function setup(ctx: OpenCode2Context): Promise<() => void> {
   const tools = new Map<string, Oc2Tool>();
   const assert = ctx.permission?.assert;
-  const hooks = await setupLegacy({
+  const { hooks, close: closeJournal } = await createLegacyHooks({
     directory: ctx.location.directory,
     hostMajor: 2,
     // D-1331-OC-PERM-1: ctx.permission.assert is the 2.x plugin check (anomalyco/opencode#50652); "missing" feeds D10.
@@ -453,14 +458,17 @@ export async function setup(ctx: OpenCode2Context): Promise<() => void> {
       await hooks.event({ event: { type: "message.part.updated", properties: { part: { type: "step-finish", sessionID: e.data?.sessionID } } } });
     }
   })().catch(() => { /* a hook never errors (ADR-0001); an ended stream is the dispose path */ });
-  return () => stop.abort();
+  return () => {
+    stop.abort();
+    void closeJournal();
+  };
 }
 
 /** ADR-0020, D-HA-6: the OpenCode 1.19.4 loader takes `export default { id, server }`; `server(input)` returns the
  *  hook object, and plugin tools ride in its `tool` map with `args` as a record of zod fields (the object shape). */
 export async function server(input: { directory?: string; client?: OpenCodeClient }, _options?: unknown) {
   const tool: Record<string, Omit<OpenCodeToolDef, "args"> & { args: unknown }> = {};
-  const hooks = await setupLegacy({
+  const { hooks, close: closeJournal } = await createLegacyHooks({
     directory: input.directory,
     client: input.client,
     hostMajor: 1,

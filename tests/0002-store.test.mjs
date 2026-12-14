@@ -4,7 +4,7 @@ import { describe, test } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import { dataRootOf, resolveConfigDir } from "../src/core/project/config-dir.ts";
@@ -22,7 +22,7 @@ import * as fts from "../src/core/store/fts.ts";
 import * as dispatch from "../src/core/hooks/dispatch.ts";
 import { appendEvent } from "../src/core/journal/append.ts";
 import { ownJournal } from "../src/core/journal/own-call.ts";
-import { writeOrSpool } from "../src/core/hooks/spool.ts";
+import { withHookDb, writeOrSpool } from "../src/core/hooks/spool.ts";
 import { listLiveOwners, removeOwnerPid, writeOwnerPid } from "../src/core/store/owners.ts";
 import { cleanupProject, sweepDeadProjects } from "../src/core/store/cleanup.ts";
 import { ctxStats } from "../src/core/tools/stats.ts";
@@ -988,13 +988,14 @@ describe("ADR-0002: a hook open never builds an index over the existing rows (#1
   // row is written first, the call returns, and the step runs after it, once, with every row kept; then D8 says ok.
   test("#1457: the in-process journal on a version-9 store writes its row and returns before the index step; the step runs after it and keeps every row", async () => {
     const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1457-own-")));
+    const journal = ownJournal();
     try {
       const sid = "s-1457-own";
       const { repo, dbPath } = seedV9(root, sid);
       const before = shape(dbPath);
       const project = { ...projectOf(dbPath, repo), agent: "pi" };
       const ctx = { project, sessionId: sid, turn: 3, signal: new AbortController().signal, protocolVersion: "" };
-      await ownJournal()(project, ctx, "ctx_execute", { text: "r1457 own call", isError: false, sandboxBytes: 0 });
+      await journal(project, ctx, "ctx_execute", { text: "r1457 own call", isError: false, sandboxBytes: 0 });
       const at = shape(dbPath);
       assert.equal(at.version, 9, "the call returned before the v10 step: no index build inside the host's call");
       assert.equal(at.index, false);
@@ -1012,12 +1013,52 @@ describe("ADR-0002: a hook open never builds an index over the existing rows (#1
       assert.equal(d8.row.status, "PASS", d8.row.detail);
       assert.equal(d8.row.detail, C.DOCTOR_PASS_DETAIL);
     } finally {
-      try {
-        rmSync(root, { recursive: true, force: true, maxRetries: 3 });
-      } catch (err) {
-        // The in-process journal keeps its handle for the life of the host; Windows keeps that file open.
-        if (process.platform !== "win32" || err.code !== "EPERM") throw err;
+      await journal.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    }
+  });
+
+  test("withHookDb closes db handle on return or throw and ownJournal.close releases cached handles", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-hook-fd-")));
+    const countFds = (targetPath) => {
+      if (process.platform !== "linux") return 0;
+      let n = 0;
+      for (const fd of readdirSync("/proc/self/fd")) {
+        try {
+          if (readlinkSync("/proc/self/fd/" + fd) === targetPath) n += 1;
+        } catch {
+          // fd closed concurrently
+        }
       }
+      return n;
+    };
+    const journal = ownJournal();
+    try {
+      const repo = join(root, "repo");
+      const dbPath = join(root, "home", ".context-mode", "projects", "p1", "context.db");
+      mkdirSync(repo, { recursive: true });
+      const project = { ...projectOf(dbPath, repo), agent: "pi" };
+      let captured;
+      await assert.rejects(
+        () => withHookDb(project, (db) => {
+          captured = db;
+          assert.equal(db.raw.isOpen, true);
+          throw new Error("boom");
+        }),
+        /boom/,
+      );
+      assert.equal(captured.raw.isOpen, false);
+      if (process.platform === "linux") assert.equal(countFds(dbPath), 0);
+
+      const ctx = { project, sessionId: "s-fd", turn: 1, signal: new AbortController().signal, protocolVersion: "" };
+      await journal(project, ctx, "ctx_execute", { text: "ok", isError: false, sandboxBytes: 0 });
+      if (process.platform === "linux") assert.equal(countFds(dbPath), 1);
+      await journal.close();
+      await journal.close();
+      if (process.platform === "linux") assert.equal(countFds(dbPath), 0);
+    } finally {
+      await journal.close();
+      rmSync(root, { recursive: true, force: true, maxRetries: 3 });
     }
   });
 

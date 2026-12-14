@@ -9,7 +9,7 @@ import {
   HOOK_BUSY_MS, HOOK_SPOOL_DIR, INDEX_WRITE_CHUNK, SPOOL_CLAIM_STALE_MS, SPOOL_DRAIN_MS, SQLITE_BUSY_CODE, SQLITE_PRIMARY_CODE_MASK,
 } from "../contracts/constants.ts";
 import type { Chunk, DbHandle, NewJournalRow, ProjectContext } from "../contracts/types.ts";
-import { metaGet, metaSet, openDb, withWrite } from "../store/db.ts";
+import { closeDb, metaGet, metaSet, openDb, withWrite } from "../store/db.ts";
 import { appendEvent, tagSubagent } from "../journal/append.ts";
 import { deleteChunkRows, insertChunks, insertUnits, reserveSource, type SourceDraft } from "../store/fts.ts";
 import { chunkText } from "../index/chunk.ts";
@@ -51,6 +51,16 @@ export async function hookDb(project: ProjectContext): Promise<DbHandle> {
   const db = await openDb(project, { inHook: true }); // D-1457-AFTER-REPLY-1: never waits for this process's index build
   db.raw.exec("PRAGMA busy_timeout = " + String(HOOK_BUSY_MS));
   return db;
+}
+
+/** Run `fn` with a short-wait hook DB handle and always close it when done. */
+export async function withHookDb<T>(project: ProjectContext, fn: (db: DbHandle) => T | Promise<T>): Promise<T> {
+  const db = await hookDb(project);
+  try {
+    return await fn(db);
+  } finally {
+    closeDb(db);
+  }
 }
 
 function spoolDir(project: ProjectContext): string {
@@ -197,15 +207,16 @@ export function writeOrSpool(project: ProjectContext, db: DbHandle, op: SpoolOp,
 export function writeDetached(project: ProjectContext, op: SpoolOp, what: string, chunks?: Chunk[]): void {
   void (async () => {
     try {
-      const db = await hookDb(project);
-      if (Date.now() < busyUntil) {
-        spool(project, op);
-      } else if (drain(project, db)) {
-        busyUntil = Date.now() + HOOK_BUSY_MS;
-        spool(project, op); // the lock is busy: the row waits behind the older ones
-      } else {
-        writeOrSpool(project, db, op, chunks);
-      }
+      await withHookDb(project, (db) => {
+        if (Date.now() < busyUntil) {
+          spool(project, op);
+        } else if (drain(project, db)) {
+          busyUntil = Date.now() + HOOK_BUSY_MS;
+          spool(project, op); // the lock is busy: the row waits behind the older ones
+        } else {
+          writeOrSpool(project, db, op, chunks);
+        }
+      });
     } catch (err) {
       try {
         if (!isBusy(err)) throw err;

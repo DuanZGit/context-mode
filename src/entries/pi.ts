@@ -320,6 +320,8 @@ export function hostExtension(pi: PiApi, host: PiHostId = "pi"): void {
     return undefined;
   });
 
+  pi.on("session_shutdown", () => journal.close());
+
   // D-OMP-TURN-1 (O2c probe), D-1435-PI-LOAD-1: both entries register the tools at load, so call 1 of every turn
   // carries them, also on hosts that build call 1 before before_agent_start (#1435). Pi request bytes stay the
   // same (ADR-0021); the before_agent_start call above is the #1098 retry.

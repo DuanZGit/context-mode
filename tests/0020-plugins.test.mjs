@@ -5,7 +5,7 @@ import { after, before, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import * as opencodePlugin from "../src/entries/opencode.ts";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, homedir } from "node:os";
 import { join } from "node:path";
 import piExtension from "../src/entries/pi.ts";
@@ -1598,5 +1598,70 @@ describe("ADR-0020 plugins", () => {
         assert.deepEqual(own.map((r) => [r.session_id, r.tool]), [["s-1457-inproc", "ctx_upgrade"]], "the call journals its own row");
       });
     }
+
+    test("pi hooks and session_shutdown leak zero context.db file descriptors across repeated turns", async (t) => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-pi-fd-")));
+      const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, CONTEXT_MODE_DATA_DIR: process.env.CONTEXT_MODE_DATA_DIR };
+      const home = join(root, "home");
+      const dataDir = join(root, "data");
+      const repo = join(root, "repo");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(repo, { recursive: true });
+      process.env.HOME = home;
+      process.env.USERPROFILE = home;
+      process.env.CONTEXT_MODE_DATA_DIR = dataDir;
+      t.after(() => {
+        for (const [k, v] of Object.entries(saved)) {
+          if (v === undefined) delete process.env[k];
+          else process.env[k] = v;
+        }
+        rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+      });
+
+      const countOpenFds = (targetPath) => {
+        if (process.platform !== "linux") return 0;
+        let n = 0;
+        for (const fd of readdirSync("/proc/self/fd")) {
+          try {
+            if (readlinkSync("/proc/self/fd/" + fd) === targetPath) n += 1;
+          } catch {
+            // closed concurrently
+          }
+        }
+        return n;
+      };
+
+      const handlers = new Map();
+      const tools = new Map();
+      piExtension({
+        on: (ev, fn) => {
+          const list = handlers.get(ev) ?? [];
+          list.push(fn);
+          handlers.set(ev, list);
+        },
+        registerTool: (tool) => tools.set(tool.name, tool),
+      });
+      const ctx = { cwd: repo, hasUI: false, sessionManager: { getSessionId: () => "s-fd-leak" } };
+      for (const fn of handlers.get("before_agent_start") ?? []) await fn({ prompt: "start" }, ctx);
+      for (let i = 0; i < 4; i++) {
+        for (const fn of handlers.get("input") ?? []) await fn({ text: `turn ${i}` }, ctx);
+        for (const fn of handlers.get("tool_call") ?? []) await fn({ toolName: "bash", toolCallId: `tc-${i}`, input: { command: "echo ok" } }, ctx);
+        for (const fn of handlers.get("tool_result") ?? []) {
+          await fn({ toolName: "bash", toolCallId: `tc-${i}`, input: { command: "echo ok" }, content: [{ type: "text", text: "ok" }], isError: false }, ctx);
+        }
+      }
+      // Allow detached prompt journal writes to finish closing their hookDb handles.
+      await sleep(50);
+
+      const project = resolveProject("pi", { env: process.env, argv: process.argv, cwd: repo, piCwd: repo });
+      if (process.platform === "linux") assert.equal(countOpenFds(project.dbPath), 0, "hooks must leave 0 open context.db FDs");
+
+      await tools.get("ctx_execute").execute("exec-1", { language: "shell", code: "echo pi-fd-test" });
+      await tools.get("ctx_execute").execute("exec-2", { language: "shell", code: "echo pi-fd-test-2" });
+      if (process.platform === "linux") assert.equal(countOpenFds(project.dbPath), 1, "ownJournal holds at most 1 handle while session is active");
+
+      for (const fn of handlers.get("session_shutdown") ?? []) await fn({}, ctx);
+      if (process.platform === "linux") assert.equal(countOpenFds(project.dbPath), 0, "session_shutdown must close cached ownJournal handles");
+    });
   });
 });
