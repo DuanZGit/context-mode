@@ -1484,6 +1484,40 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           rmSync(root, { recursive: true, force: true });
         }
       });
+
+      // D-SEARCH-4: SQLite length(term) counts code points, so the typo window and the edit distance count code points too.
+      // Property (seeded): a word of 5-9 letters with one letter swapped finds its chunk, for a BMP alphabet and for
+      // alphabets outside the BMP (one letter = two UTF-16 units). Counting UTF-16 units put the window at twice the term
+      // length, so every astral case found nothing.
+      test("[search-L4] typo correction counts code points: one swapped letter outside the BMP is one edit", async () => {
+        const alphabets = { cyrillic: [0x430, 0x44f], deseret: [0x10428, 0x1044f], gothic: [0x10330, 0x10340], cjkExtB: [0x20000, 0x20fff] };
+        let seed = 42;
+        const rnd = () => {
+          seed = (seed + 0x6d2b79f5) | 0;
+          let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+        for (const [name, [lo, hi]] of Object.entries(alphabets)) {
+          const letter = () => String.fromCodePoint(lo + Math.floor(rnd() * (hi - lo + 1)));
+          for (let i = 0; i < 6; i++) {
+            const word = Array.from({ length: 5 + Math.floor(rnd() * 5) }, letter);
+            const typo = [...word];
+            const at = Math.floor(rnd() * word.length);
+            do typo[at] = letter(); while (typo[at] === word[at]);
+            const { db, root, project } = await freshDb("t" + String(i) + name.slice(0, 1).repeat(14));
+            try {
+              const text = `alpha ${word.join("")} omega`;
+              const id = ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
+              const q = typo.join("");
+              assert.deepEqual(ftsQuery(db, q, "session", project, "s1", 10, 0).map((h) => h.sourceId), [id], `${name} seed case ${i}: ${JSON.stringify(q)} for ${JSON.stringify(word.join(""))}`);
+            } finally {
+              closeDb(db);
+              rmSync(root, { recursive: true, force: true });
+            }
+          }
+        }
+      });
     });
 
     // Moved from tests/store/snippet.test.mjs
